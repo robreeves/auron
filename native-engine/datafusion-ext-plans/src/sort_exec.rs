@@ -27,7 +27,7 @@ use std::{
 };
 
 use arrow::{
-    array::ArrayRef,
+    array::{ArrayRef, UInt32Array},
     compute::{SortOptions, sort_to_indices},
     datatypes::{DataType, Schema, SchemaRef},
     record_batch::{RecordBatch, RecordBatchOptions},
@@ -455,7 +455,9 @@ impl MemConsumer for ExternalSorter {
 
 trait SortedBlock: Send {
     fn is_single_batch(&self) -> bool;
-    fn next_batch(&mut self) -> Result<Option<RecordBatch>>;
+    /// Returns the next batch, and its sorted row order when its rows are not
+    /// stored in sorted order.
+    fn next_batch(&mut self) -> Result<Option<(RecordBatch, Option<Vec<u32>>)>>;
     fn next_key(&mut self) -> Result<()>;
     fn cur_key(&self) -> &[u8];
     fn is_equal_to_prev_key(&self) -> bool;
@@ -465,6 +467,7 @@ trait SortedBlock: Send {
 struct InMemSortedBlock {
     sorted_keys: VecDeque<InMemRowsKeyCollector>,
     sorted_batches: VecDeque<RecordBatch>,
+    row_orders: VecDeque<Option<Vec<u32>>>,
     mem_used: usize,
     cur_row_idx: usize,
 }
@@ -474,14 +477,16 @@ impl SortedBlock for InMemSortedBlock {
         self.sorted_batches.len() == 1
     }
 
-    fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+    fn next_batch(&mut self) -> Result<Option<(RecordBatch, Option<Vec<u32>>)>> {
         let batch = self.sorted_batches.pop_front();
         if let Some(batch) = batch {
+            let row_order = self.row_orders.pop_front().expect("missing row order");
             self.mem_used -= batch.get_batch_mem_size();
             self.mem_used -= self.sorted_keys[0].mem_size();
+            self.mem_used -= row_order.as_ref().map_or(0, |order| order.allocated_size());
             self.sorted_keys.pop_front().expect("missing key");
             self.cur_row_idx = usize::MAX;
-            Ok(Some(batch))
+            Ok(Some((batch, row_order)))
         } else {
             Ok(None)
         }
@@ -521,7 +526,7 @@ impl SortedBlock for SpillSortedBlock {
         false
     }
 
-    fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
+    fn next_batch(&mut self) -> Result<Option<(RecordBatch, Option<Vec<u32>>)>> {
         if let Some((num_rows, cols)) = read_one_batch(&mut self.spill_reader, &self.pruned_schema)?
         {
             let batch = RecordBatch::try_new_with_options(
@@ -529,7 +534,7 @@ impl SortedBlock for SpillSortedBlock {
                 cols,
                 &RecordBatchOptions::new().with_row_count(Some(num_rows)),
             )?;
-            Ok(Some(batch))
+            Ok(Some((batch, None)))
         } else {
             Ok(None)
         }
@@ -561,7 +566,27 @@ trait SortedBlockBuilder<B: SortedBlock, KS: KeyCollector> {
 struct InMemSortedBlockBuilder {
     sorted_keys: VecDeque<InMemRowsKeyCollector>,
     sorted_batches: VecDeque<RecordBatch>,
+    row_orders: VecDeque<Option<Vec<u32>>>,
     mem_used: usize,
+}
+
+impl InMemSortedBlockBuilder {
+    /// Adds a batch with keys in sorted order. `row_order` maps each sorted
+    /// position to a row of `batch` when the batch itself is not sorted.
+    fn add_batch_with_row_order(
+        &mut self,
+        batch: RecordBatch,
+        keys: InMemRowsKeyCollector,
+        row_order: Option<Vec<u32>>,
+    ) -> Result<()> {
+        self.mem_used += batch.get_batch_mem_size();
+        self.mem_used += keys.mem_size();
+        self.mem_used += row_order.as_ref().map_or(0, |order| order.allocated_size());
+        self.sorted_keys.push_back(keys);
+        self.sorted_batches.push_back(batch);
+        self.row_orders.push_back(row_order);
+        Ok(())
+    }
 }
 
 impl SortedBlockBuilder<InMemSortedBlock, InMemRowsKeyCollector> for InMemSortedBlockBuilder {
@@ -570,11 +595,7 @@ impl SortedBlockBuilder<InMemSortedBlock, InMemRowsKeyCollector> for InMemSorted
         batch: RecordBatch,
         keys: InMemRowsKeyCollector,
     ) -> Result<()> {
-        self.mem_used += batch.get_batch_mem_size();
-        self.mem_used += keys.mem_size();
-        self.sorted_keys.push_back(keys);
-        self.sorted_batches.push_back(batch);
-        Ok(())
+        self.add_batch_with_row_order(batch, keys, None)
     }
 
     fn finish(mut self) -> Result<InMemSortedBlock> {
@@ -583,6 +604,7 @@ impl SortedBlockBuilder<InMemSortedBlock, InMemRowsKeyCollector> for InMemSorted
         Ok(InMemSortedBlock {
             sorted_keys: self.sorted_keys,
             sorted_batches: self.sorted_batches,
+            row_orders: self.row_orders,
             cur_row_idx: 0,
             mem_used: self.mem_used,
         })
@@ -653,10 +675,24 @@ impl ExternalSorter {
         // `sort_to_indices` on the raw array instead (~6x faster on the batch
         // in-place sort). The batch is sorted and limited here; the rest of the
         // pipeline (encode for K-way merge, output) is unchanged.
-        let is_fast_path = self
+        // Gathering nested columns copies every element, so keep a batch with
+        // nested columns unsorted when no row is cut by the limit, and let the
+        // merge read it in sorted row order.
+        let keep_unsorted =
+            self.prune_sort_keys_from_batch.has_nested_cols && batch.num_rows() <= self.limit;
+        let has_primitive_key = self
             .prune_sort_keys_from_batch
             .primitive_fast_path
             .is_some();
+        let is_fast_path = has_primitive_key && !keep_unsorted;
+        let primitive_indices = if has_primitive_key && keep_unsorted {
+            let indices = self
+                .prune_sort_keys_from_batch
+                .primitive_sort_indices(&batch, self.limit)?;
+            Some(indices.values().to_vec())
+        } else {
+            None
+        };
         let batch = if is_fast_path {
             self.prune_sort_keys_from_batch
                 .sort_batch_in_place(batch, self.limit)?
@@ -673,6 +709,8 @@ impl ExternalSorter {
         // the `take_batch` below.
         let sorted_indices = if is_fast_path {
             None
+        } else if primitive_indices.is_some() {
+            primitive_indices
         } else if keys.size() / keys.num_rows() <= 8 {
             Some(
                 (0..keys.num_rows() as u32)
@@ -718,10 +756,14 @@ impl ExternalSorter {
         key_collector.freeze();
 
         // build batch
+        let mut row_order = None;
         let sorted_batch = if !self.prune_sort_keys_from_batch.is_all_pruned() {
             if is_fast_path {
                 // batch is already sorted and pruned by `sort_batch_in_place`;
                 // avoid an extra `take_batch` copy.
+                batch
+            } else if keep_unsorted {
+                row_order = sorted_indices;
                 batch
             } else {
                 take_batch(batch, sorted_indices.expect("non-fast-path indices"))?
@@ -732,7 +774,7 @@ impl ExternalSorter {
 
         // add to in-mem blocks
         let mut block_builder = InMemSortedBlockBuilder::default();
-        block_builder.add_batch_and_keys(sorted_batch, key_collector)?;
+        block_builder.add_batch_with_row_order(sorted_batch, key_collector, row_order)?;
         self.in_mem_blocks.lock().push(block_builder.finish()?);
 
         let mem_used = self.mem_used();
@@ -874,6 +916,7 @@ struct SortedBlockCursor<B: SortedBlock> {
     input: B,
     cur_batch_num_rows: usize,
     cur_batches: Vec<RecordBatch>,
+    cur_row_orders: Vec<Option<Vec<u32>>>,
     cur_batches_changed: bool,
     cur_key_row_idx: usize,
     cur_batch_idx: usize,
@@ -899,6 +942,7 @@ impl<B: SortedBlock> SortedBlockCursor<B> {
             input: block,
             cur_batch_num_rows: 0,
             cur_batches: vec![],
+            cur_row_orders: vec![],
             cur_batches_changed: false,
             cur_key_row_idx: 0,
             cur_batch_idx: 0,
@@ -933,10 +977,11 @@ impl<B: SortedBlock> SortedBlockCursor<B> {
     }
 
     fn load_next_batch(&mut self) -> Result<bool> {
-        if let Some(batch) = self.input.next_batch()? {
+        if let Some((batch, row_order)) = self.input.next_batch()? {
             self.cur_batch_num_rows = batch.num_rows();
             self.cur_mem_used += batch.get_batch_mem_size();
             self.cur_batches.push(batch);
+            self.cur_row_orders.push(row_order);
             self.cur_key_row_idx = 0;
             self.cur_batches_changed = true;
             return Ok(true);
@@ -945,9 +990,13 @@ impl<B: SortedBlock> SortedBlockCursor<B> {
         Ok(false)
     }
 
+    /// Returns the batch and row of the next sorted row.
     fn next_row(&mut self) -> (usize, usize) {
         let batch_idx = self.cur_batch_idx;
-        let row_idx = self.cur_row_idx;
+        let row_idx = match &self.cur_row_orders[batch_idx] {
+            Some(row_order) => row_order[self.cur_row_idx] as usize,
+            None => self.cur_row_idx,
+        };
 
         self.cur_row_idx += 1;
         if self.cur_row_idx >= self.cur_batches[self.cur_batch_idx].num_rows() {
@@ -963,6 +1012,7 @@ impl<B: SortedBlock> SortedBlockCursor<B> {
                 self.cur_batches_changed = true;
                 self.cur_mem_used -= batch.get_batch_mem_size();
             }
+            self.cur_row_orders.drain(..self.cur_batch_idx);
             self.cur_batch_idx = 0;
         }
     }
@@ -1189,6 +1239,8 @@ struct PruneSortKeysFromBatch {
     restored_schema: SchemaRef,
     pruned_schema: SchemaRef,
     primitive_fast_path: Option<PrimitiveSortKey>,
+    /// whether a retained column is nested, which makes gathering rows costly
+    has_nested_cols: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1262,6 +1314,10 @@ impl PruneSortKeysFromBatch {
             key_exprs: exprs.to_vec(),
             key_cols: pruned_cols,
             restored_col_mappers,
+            has_nested_cols: pruned_schema
+                .fields()
+                .iter()
+                .any(|field| field.data_type().is_nested()),
             pruned_schema,
             restored_schema,
             primitive_fast_path: PrimitiveSortKey::try_new(&input_schema, exprs),
@@ -1281,7 +1337,13 @@ impl PruneSortKeysFromBatch {
     /// already sorted and pruned. No-op precondition: `primitive_fast_path`
     /// must be `Some`; the caller checks `is_fast_path` before calling.
     fn sort_batch_in_place(&self, batch: RecordBatch, limit: usize) -> Result<RecordBatch> {
-        // safety/correctness: only reached when is_fast_path == true
+        let indices = self.primitive_sort_indices(&batch, limit)?;
+        take_batch(batch, indices)
+    }
+
+    /// Returns the first `limit` row indices of `batch` in sorted order, using
+    /// the single-column primitive key. Requires `primitive_fast_path`.
+    fn primitive_sort_indices(&self, batch: &RecordBatch, limit: usize) -> Result<UInt32Array> {
         let key = self
             .primitive_fast_path
             .as_ref()
@@ -1289,7 +1351,7 @@ impl PruneSortKeysFromBatch {
         let array = key
             .sort_expr
             .expr
-            .evaluate(&batch)
+            .evaluate(batch)
             .and_then(|cv| cv.into_array(batch.num_rows()))?;
         let options = SortOptions {
             descending: key.sort_expr.options.descending,
@@ -1298,11 +1360,10 @@ impl PruneSortKeysFromBatch {
         // Pass `limit` straight to `sort_to_indices` so Arrow uses partial
         // sorting (it only emits the top-`limit` indices); when `limit`
         // covers the whole batch Arrow internally falls back to a full sort,
-        // so this is never worse than `None`. The returned `UInt32Array` is
+        // so this is never worse than `None`. The returned `UInt32Array` can be
         // handed directly to `take_batch` (which accepts a `PrimitiveArray`)
         // instead of being copied through an intermediate `Vec<u32>`.
-        let indices = sort_to_indices(&array, Some(options), Some(limit))?;
-        take_batch(batch, indices)
+        Ok(sort_to_indices(&array, Some(options), Some(limit))?)
     }
 
     fn pruned_schema(&self) -> SchemaRef {
@@ -1717,6 +1778,217 @@ mod test {
         ];
         assert_batches_eq!(expected, &batches);
         Ok(())
+    }
+
+    /// Sorts with nested payload columns, which keep unsorted batches and a
+    /// row order in memory instead of gathering rows at insert.
+    mod nested_payload {
+        use std::sync::Arc;
+
+        use arrow::{
+            array::*,
+            compute::{SortOptions, concat_batches, lexsort_to_indices, take_record_batch},
+            datatypes::*,
+            record_batch::RecordBatch,
+        };
+        use auron_memmgr::{MemConsumer, MemManager};
+        use datafusion::{
+            common::Result,
+            physical_expr::{PhysicalSortExpr, expressions::Column},
+            physical_plan::{ExecutionPlan, common, test::TestMemoryExec},
+            prelude::SessionContext,
+        };
+
+        use crate::{
+            common::{
+                execution_context::ExecutionContext, optimized_batch::materialize_optimized_stream,
+            },
+            sort_exec::{NUM_MAX_MERGING_BATCHES, SortExec},
+        };
+
+        /// Batches with unique keys, a nullable `List<Struct>` column and a string.
+        fn payload_batches(num_batches: usize, rows_per_batch: usize) -> Result<Vec<RecordBatch>> {
+            let n = (num_batches * rows_per_batch) as i32;
+            let keys = (0..n).map(|i| (i * 7919) % n).collect::<Vec<_>>();
+            keys.chunks(rows_per_batch)
+                .map(|keys| {
+                    let fields = Fields::from(vec![
+                        Field::new("id", DataType::Int32, true),
+                        Field::new("name", DataType::Utf8, true),
+                    ]);
+                    let mut skills = ListBuilder::new(StructBuilder::from_fields(fields, 0));
+                    for &k in keys {
+                        for i in 0..k.rem_euclid(5) {
+                            let v = skills.values();
+                            v.field_builder::<Int32Builder>(0)
+                                .expect("field")
+                                .append_option((i != 1).then_some(k * 10 + i));
+                            v.field_builder::<StringBuilder>(1)
+                                .expect("field")
+                                .append_value(format!("s{k}_{i}"));
+                            v.append(i != 3);
+                        }
+                        skills.append(k % 7 != 2);
+                    }
+                    let skills = Arc::new(skills.finish()) as ArrayRef;
+                    let tags = StringArray::from_iter(
+                        keys.iter()
+                            .map(|k| (k % 3 != 0).then(|| format!("t{}", k % 11))),
+                    );
+                    let schema = Arc::new(Schema::new(vec![
+                        Field::new("key", DataType::Int32, false),
+                        Field::new("skills", skills.data_type().clone(), true),
+                        Field::new("tag", DataType::Utf8, true),
+                    ]));
+                    Ok(RecordBatch::try_new(
+                        schema,
+                        vec![
+                            Arc::new(Int32Array::from(keys.to_vec())),
+                            skills,
+                            Arc::new(tags),
+                        ],
+                    )?)
+                })
+                .collect()
+        }
+
+        /// Sort by `key`, or by `tag` then `key` to use the row comparison sort.
+        fn sort_exprs(by_tag: bool, descending: bool) -> Vec<PhysicalSortExpr> {
+            let options = SortOptions {
+                descending,
+                nulls_first: false,
+            };
+            let mut cols = vec![];
+            if by_tag {
+                cols.push(Column::new("tag", 2));
+            }
+            cols.push(Column::new("key", 0));
+            cols.into_iter()
+                .map(|col| PhysicalSortExpr {
+                    expr: Arc::new(col),
+                    options,
+                })
+                .collect()
+        }
+
+        fn expected(
+            batches: &[RecordBatch],
+            exprs: &[PhysicalSortExpr],
+            limit: Option<usize>,
+            offset: usize,
+        ) -> Result<RecordBatch> {
+            let all = concat_batches(&batches[0].schema(), batches)?;
+            let columns = exprs
+                .iter()
+                .map(|e| {
+                    Ok(arrow::compute::SortColumn {
+                        values: e.expr.evaluate(&all)?.into_array(all.num_rows())?,
+                        options: Some(e.options),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let indices = lexsort_to_indices(&columns, None)?;
+            let end = limit.unwrap_or(indices.len()).min(indices.len());
+            Ok(take_record_batch(
+                &all,
+                &indices.slice(offset, end - offset),
+            )?)
+        }
+
+        async fn run_sort(
+            batches: &[RecordBatch],
+            exprs: Vec<PhysicalSortExpr>,
+            limit: Option<usize>,
+            offset: usize,
+            spill_every_batch: bool,
+        ) -> Result<RecordBatch> {
+            MemManager::init(1 << 30);
+            let schema = batches[0].schema();
+            let input = Arc::new(TestMemoryExec::try_new(
+                &[batches.to_vec()],
+                schema.clone(),
+                None,
+            )?);
+            let sort = SortExec::new(input, exprs, limit, offset);
+            let task_ctx = SessionContext::new().task_ctx();
+            let projection = (0..schema.fields().len()).collect::<Vec<_>>();
+            let exec_ctx = ExecutionContext::new(task_ctx, 0, schema.clone(), &sort.metrics);
+            let sorter = sort.init_sorter(exec_ctx.clone(), &projection)?;
+            let batches = batches.to_vec();
+            let stream = exec_ctx.output_with_sender("Sort", move |sender| async move {
+                for batch in batches {
+                    sorter.insert_batch(batch).await?;
+                    if spill_every_batch {
+                        sorter.spill().await?;
+                    }
+                }
+                sorter.output(sender).await
+            });
+            Ok(concat_batches(&schema, &common::collect(stream).await?)?)
+        }
+
+        #[tokio::test]
+        async fn sorts_in_memory_and_with_spills() -> Result<()> {
+            let batches = payload_batches(NUM_MAX_MERGING_BATCHES + 3, 20)?;
+            for by_tag in [false, true] {
+                for descending in [false, true] {
+                    let exprs = sort_exprs(by_tag, descending);
+                    let expected = expected(&batches, &exprs, None, 0)?;
+                    for spill_every_batch in [false, true] {
+                        let output =
+                            run_sort(&batches, exprs.clone(), None, 0, spill_every_batch).await?;
+                        assert_eq!(
+                            output, expected,
+                            "by_tag={by_tag} descending={descending} spill={spill_every_batch}"
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn sorts_with_limit_and_offset() -> Result<()> {
+            let batches = payload_batches(5, 30)?;
+            for by_tag in [false, true] {
+                for spill_every_batch in [false, true] {
+                    // a limit below the batch size truncates each sorted batch
+                    let exprs = sort_exprs(by_tag, false);
+                    let output =
+                        run_sort(&batches, exprs.clone(), Some(17), 4, spill_every_batch).await?;
+                    assert_eq!(output, expected(&batches, &exprs, Some(17), 4)?);
+                    let exprs = sort_exprs(by_tag, true);
+                    let output =
+                        run_sort(&batches, exprs.clone(), Some(100), 45, spill_every_batch).await?;
+                    assert_eq!(output, expected(&batches, &exprs, Some(100), 45)?);
+                }
+            }
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn sorts_with_key_rows_output() -> Result<()> {
+            MemManager::init(1 << 30);
+            let batches = payload_batches(4, 25)?;
+            let schema = batches[0].schema();
+            let input = Arc::new(TestMemoryExec::try_new(
+                std::slice::from_ref(&batches),
+                schema.clone(),
+                None,
+            )?);
+            let exprs = sort_exprs(false, false);
+            let sort = SortExec::new(input, exprs.clone(), None, 0);
+            let output = sort.execute_projected_with_key_rows(
+                0,
+                SessionContext::new().task_ctx(),
+                &[2, 1, 0],
+            )?;
+            let output_schema = output.schema();
+            let collected = common::collect(materialize_optimized_stream(output)).await?;
+            let expected = expected(&batches, &exprs, None, 0)?.project(&[2, 1, 0])?;
+            assert_eq!(concat_batches(&output_schema, &collected)?, expected);
+            Ok(())
+        }
     }
 
     #[tokio::test]
